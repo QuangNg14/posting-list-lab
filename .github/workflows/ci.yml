@@ -1,0 +1,50 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        cxx: [g++, clang++]
+        flags: ["-O3 -DNDEBUG", "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build with warnings as errors, then test
+        run: |
+          mkdir build
+          compile="${{ matrix.cxx }} -std=c++17 -Wall -Wextra -Wpedantic -Werror ${{ matrix.flags }} -ffp-contract=off"
+          $compile search.cpp index_file.cpp tests.cpp -o build/tests
+          $compile search.cpp index_file.cpp main.cpp bench.cpp -o build/postings
+          ./build/tests
+          ./build/postings bench 2000
+      - name: A saved index answers like a direct search
+        run: |
+          ./build/postings build example.txt build/example.index
+          ./build/postings search example.txt 3 copper lantern | tee build/direct.txt
+          ./build/postings query build/example.index 3 copper lantern | diff build/direct.txt -
+
+  relevance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: {OPENBLAS_NUM_THREADS: 1, OMP_NUM_THREADS: 1, TOKENIZERS_PARALLELISM: "false"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.12", cache: pip, cache-dependency-path: retrieval/requirements.txt}
+      - name: Fetch the pinned model and dataset
+        run: |
+          python -m pip install -r retrieval/requirements.txt
+          python retrieval/prepare.py
+      - run: python -m unittest discover -s retrieval
+      - name: Relevance floors over all 300 judged queries
+        run: python retrieval/gate.py

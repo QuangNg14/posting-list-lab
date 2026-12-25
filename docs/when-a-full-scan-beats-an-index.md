@@ -47,3 +47,21 @@ zig c++ -std=c++17 -O3 -DNDEBUG search.cpp tests.cpp -o build/tests
 The [fixture and timing loop](https://github.com/QuangNg14/posting-list-lab/blob/e8d52ec0e265f8d8c464e01eb168a79a1f8106db/bench.cpp#L14-L60) fix the seed at `1207`. Each document has 12 tokens: `stock`, a unique item ID, and ten sampled parts. Each pass runs 48 queries, twelve per regime, with `k=10`. The loop alternates which engine goes first. It discards three warmup passes, then collects twelve measured passes: 144 observations per engine per regime.
 
 Look for `exact_top_k_pairs=720` before comparing timings. After **both timers stop** for each pair, the harness compares the ordered hits, including [exact document IDs and scores](https://github.com/QuangNg14/posting-list-lab/blob/e8d52ec0e265f8d8c464e01eb168a79a1f8106db/search.hpp#L16-L18). A mismatch stops the run. Matching times aren't the reproduction criterion; matching rankings let you interpret the times your machine produces.
+
+## Addendum: an index that wins both
+
+Everything above describes revision `e8d52ec`. The index lost on `stock` for two reasons: it scored every posting, and it kept the scores in a hash table. A later [pruned index](../README.md#why-skipping-is-safe) removes both and still returns the same documents, scores and order.
+
+Postings are cut into blocks of 128, and each block records the largest BM25 contribution inside it. Lists are read together in document order, so each score is finished before the next document and needs no table. After ten hits, a block whose bound can't beat the tenth score is skipped.
+
+On a different machine from the one above (a Linux VM, g++ 13.3), the median for `stock` over 12,000 documents was:
+
+| Path | Median | Postings scored |
+| --- | ---: | ---: |
+| Scan | 218 microseconds | 12,000 |
+| Exhaustive index | 716 microseconds | 12,000 |
+| Pruned index | 5.0 microseconds | 128 |
+
+That number flatters pruning. All documents have the same length and one `stock` each, so all scores tie and the first block decides the query. Natural text is less kind. On 300 SciFact queries with `k=10`, the pruned index still scored 24% of the postings. Its median was 119 microseconds against 329 for the exhaustive index, but it was slower on 18 of the 300 queries. On long queries, visiting every list for each document costs more than the hash table did.
+
+So I'd keep the lesson and change the conclusion. A term in every document doesn't have to favor a scan, but the reason depends on the query: sometimes blocks are skipped, and sometimes the gain is only a cheaper loop. The [README](../README.md#linux-vm-three-paths) has every regime, including those where pruning loses.
