@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace search {
@@ -29,56 +30,77 @@ std::vector<Entry> frequencies(std::vector<Id>& ids) {
     return result;
 }
 
+double saturation(std::uint32_t count, double norm) { return count * 2.2 / (count + norm); }
+
+// Paths agree bit for bit only if each contribution is rounded before it is added to a total.
+// GCC may fuse the two steps on targets with FMA (ARM, -march=native); -ffp-contract=off stops it.
 double contribution(const Term& t, const Entry& e, double norm) {
-    return t.weight * (e.count * 2.2 / (e.count + norm));
+    return t.weight * saturation(e.count, norm);
+}
+
+double inverse_frequency(std::size_t documents, std::size_t matching) {
+    return std::log1p((documents - matching + 0.5) / (matching + 0.5));
+}
+
+// Turns document lengths into BM25 length normalization, in place.
+void normalize(std::vector<double>& lengths) {
+    double total = 0;
+    for (double length : lengths) total += length;
+    const double average = total == 0 ? 1.0 : total / lengths.size();
+    for (double& length : lengths) length = 1.2 * (0.25 + 0.75 * length / average);
+}
+
+bool ranks_before(const Hit& a, const Hit& b) {
+    return a.score != b.score ? a.score > b.score : a.doc < b.doc;
 }
 
 Hits top(Hits hits, std::size_t k) {
     const auto count = std::min(k, hits.size());
-    std::partial_sort(hits.begin(), hits.begin() + count, hits.end(), [](Hit a, Hit b) {
-        return a.score != b.score ? a.score > b.score : a.doc < b.doc;
-    });
+    std::partial_sort(hits.begin(), hits.begin() + count, hits.end(), ranks_before);
     hits.resize(count);
     return hits;
 }
 
+constexpr Id no_doc = std::numeric_limits<Id>::max();
+
 Id checked_id(std::size_t value) {
-    if (value >= std::numeric_limits<Id>::max()) throw std::length_error("corpus exceeds 32-bit index");
+    if (value >= no_doc) throw std::length_error("corpus exceeds 32-bit index");
     return static_cast<Id>(value);
 }
 }
 
 Corpus::Corpus(const std::vector<std::string>& lines) {
     checked_id(lines.size());
+    Dictionary dictionary;
     std::vector<std::size_t> df;
-    double total_length = 0;
+    std::vector<double> norms;
     for (const auto& line : lines) {
         std::vector<Id> ids;
         for (const auto& token : tokens(line)) {
-            auto [it, fresh] = ids_.try_emplace(token, checked_id(ids_.size()));
+            auto [it, fresh] = dictionary.ids.try_emplace(token, checked_id(dictionary.ids.size()));
             if (fresh) df.push_back(0);
             ids.push_back(it->second);
         }
         checked_id(ids.size());
         auto terms = frequencies(ids);
         for (auto e : terms) ++df[e.id];
-        const auto length = static_cast<double>(ids.size());
-        docs_.push_back({std::move(terms), length});
-        total_length += length;
+        docs_.push_back({std::move(terms), 0});
+        norms.push_back(static_cast<double>(ids.size()));
     }
-    const double average = total_length == 0 ? 1.0 : total_length / docs_.size();
-    for (auto& doc : docs_) doc.norm = 1.2 * (0.25 + 0.75 * doc.norm / average);
-    for (auto n : df) idf_.push_back(std::log1p((docs_.size() - n + 0.5) / (n + 0.5)));
+    normalize(norms);
+    for (std::size_t i = 0; i < docs_.size(); ++i) docs_[i].norm = norms[i];
+    for (auto n : df) dictionary.idf.push_back(inverse_frequency(docs_.size(), n));
+    dictionary_ = std::make_shared<const Dictionary>(std::move(dictionary));
 }
 
-std::vector<Term> Corpus::analyze(std::string_view query) const {
-    std::vector<Id> ids;
+std::vector<Term> Dictionary::analyze(std::string_view query) const {
+    std::vector<Id> found;
     for (const auto& token : tokens(query)) {
-        if (auto it = ids_.find(token); it != ids_.end()) ids.push_back(it->second);
+        if (auto it = ids.find(token); it != ids.end()) found.push_back(it->second);
     }
-    checked_id(ids.size());
+    checked_id(found.size());
     std::vector<Term> terms;
-    for (auto e : frequencies(ids)) terms.push_back({e.id, e.count * idf_[e.id]});
+    for (auto e : frequencies(found)) terms.push_back({e.id, e.count * idf[e.id]});
     return terms;
 }
 
@@ -130,5 +152,157 @@ std::size_t Index::reserved_bytes() const {
     std::size_t n = lists_.capacity() * sizeof(std::vector<Entry>);
     for (const auto& list : lists_) n += list.capacity() * sizeof(Entry);
     return n;
+}
+
+PrunedIndex::PrunedIndex(const Corpus& corpus) : dictionary_(corpus.dictionary()) {
+    auto& [starts, entries] = postings_;
+    starts.assign(corpus.vocabulary_size() + 1, 0);
+    for (const auto& doc : corpus.documents()) {
+        norms_.push_back(doc.norm);
+        for (auto e : doc.terms) ++starts[e.id + 1];
+    }
+    std::partial_sum(starts.begin(), starts.end(), starts.begin());
+    entries.resize(starts.back());
+    auto next = starts;
+    for (Id id = 0; id < corpus.documents().size(); ++id) {
+        for (auto e : corpus.documents()[id].terms) entries[next[e.id]++] = {id, e.count};
+    }
+    build_blocks();
+}
+
+PrunedIndex::PrunedIndex(std::unordered_map<std::string, Id> ids, Postings postings, std::size_t documents)
+    : postings_(std::move(postings)), norms_(documents) {
+    // Document lengths and frequencies follow from the postings, and the doubles from those,
+    // through the same functions Corpus uses. A loaded index therefore scores identically.
+    Dictionary dictionary{std::move(ids), {}};
+    for (std::size_t t = 0; t + 1 < postings_.starts.size(); ++t) {
+        dictionary.idf.push_back(inverse_frequency(documents, postings_.starts[t + 1] - postings_.starts[t]));
+    }
+    dictionary_ = std::make_shared<const Dictionary>(std::move(dictionary));
+    for (auto e : postings_.entries) norms_[e.id] += e.count;
+    normalize(norms_);
+    build_blocks();
+}
+
+void PrunedIndex::build_blocks() {
+    const auto& [starts, entries] = postings_;
+    block_starts_.push_back(0);
+    for (std::size_t t = 0; t + 1 < starts.size(); ++t) {
+        for (auto i = starts[t]; i < starts[t + 1]; i += block_size) {
+            const auto end = std::min(i + block_size, starts[t + 1]);
+            Block block{0, entries[end - 1].id};
+            for (auto j = i; j < end; ++j) {
+                block.bound = std::max(block.bound, saturation(entries[j].count, norms_[entries[j].id]));
+            }
+            blocks_.push_back(block);
+        }
+        block_starts_.push_back(blocks_.size());
+    }
+}
+
+struct PrunedIndex::Cursor {
+    double weight;
+    const Entry* begin;
+    const Entry* end;
+    const Block* blocks_begin;
+    const Block* blocks_end;
+    const Entry* at = begin;            // first posting not yet passed
+    const Block* block = blocks_begin;  // first block not yet passed
+    double bound = 0;                   // most this list can add to a document in this window
+    double score = 0;                   // what it adds to the current document
+    bool required = true;
+
+    Id doc() const { return at == end ? no_doc : at->id; }
+    Id block_last() const { return block == blocks_end ? no_doc : block->last; }
+    void seek(Id target) {
+        while (block != blocks_end && block->last < target) ++block;
+        if (block == blocks_end) { at = end; return; }
+        at = std::max(at, begin + (block - blocks_begin) * block_size);
+        while (at->id < target) ++at;  // stays inside the block, whose last ID is >= target
+    }
+};
+
+// Document-at-a-time MaxScore over block bounds. Document IDs are cut into windows that end
+// where the nearest block ends, so each list has a single bound inside a window.
+//
+// Skipping needs no tolerance. Every total, bound or score, is added in term order, and rounded
+// addition and multiplication never reverse an inequality: replacing contributions with values
+// at least as large yields a computed total at least as large as the computed score.
+Hits PrunedIndex::retrieve(std::string_view query, std::size_t k, std::size_t* scored) const {
+    std::vector<Cursor> lists;
+    if (k > 0) {
+        for (const auto& t : dictionary_->analyze(query)) {
+            const auto* entries = postings_.entries.data();
+            lists.push_back({t.weight, entries + postings_.starts[t.id], entries + postings_.starts[t.id + 1],
+                             blocks_.data() + block_starts_[t.id], blocks_.data() + block_starts_[t.id + 1]});
+        }
+    }
+    std::size_t work = 0;
+    const auto contribute = [&](Cursor& list, Id doc) {
+        if (list.doc() != doc) return 0.0;
+        ++work;
+        return list.weight * saturation(list.at++->count, norms_[doc]);
+    };
+    Hits best;             // once it holds k hits, a heap with the lowest-ranked in front
+    double threshold = 0;  // score to beat; documents arrive in ID order, so a tie loses
+    for (Id from = 0;;) {
+        Id last = no_doc;
+        for (auto& list : lists) {
+            list.seek(from);
+            last = std::min(last, list.block_last());
+        }
+        if (last == no_doc) break;
+        // Lists whose bounds together stay within the threshold are optional: a document found
+        // only in those cannot enter. If every list is optional, the window is skipped.
+        double optional = 0;
+        Id next = no_doc;
+        for (auto& list : lists) {
+            list.bound = list.doc() > last ? 0 : list.weight * list.block->bound;
+            list.required = optional + list.bound > threshold;
+            if (list.required) next = std::min(next, list.doc());
+            else optional += list.bound;
+        }
+        while (next <= last) {
+            const Id doc = next;
+            next = no_doc;
+            double bound = 0;
+            for (auto& list : lists) {
+                if (list.required) {
+                    list.score = contribute(list, doc);
+                    next = std::min(next, list.doc());
+                }
+                bound += list.required ? list.score : list.bound;
+            }
+            if (bound <= threshold) continue;
+            Hit hit{doc, 0};
+            for (auto& list : lists) {
+                if (!list.required) {
+                    list.seek(doc);
+                    list.score = contribute(list, doc);
+                }
+                hit.score += list.score;
+            }
+            if (hit.score <= threshold) continue;
+            if (best.size() == k) {
+                std::pop_heap(best.begin(), best.end(), ranks_before);
+                best.back() = hit;
+                std::push_heap(best.begin(), best.end(), ranks_before);
+            } else {
+                best.push_back(hit);
+                if (best.size() == k) std::make_heap(best.begin(), best.end(), ranks_before);
+            }
+            if (best.size() == k) threshold = best.front().score;
+        }
+        from = last + 1;
+    }
+    std::sort(best.begin(), best.end(), ranks_before);
+    if (scored) *scored = work;
+    return best;
+}
+
+std::size_t PrunedIndex::reserved_bytes() const {
+    return postings_.starts.capacity() * sizeof(std::size_t) + postings_.entries.capacity() * sizeof(Entry)
+        + norms_.capacity() * sizeof(double) + blocks_.capacity() * sizeof(Block)
+        + block_starts_.capacity() * sizeof(std::size_t);
 }
 }

@@ -18,7 +18,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     const search::Corpus corpus(lines);
-    const search::Index index(corpus);
+    // Fusion and MRR read the full ranking, so nothing is skipped here.
+    const search::PrunedIndex index(corpus);
     while (std::getline(std::cin, line)) {
         for (auto hit : index.retrieve(line, lines.size())) std::cout << hit.doc << ' ';
         std::cout << std::endl;

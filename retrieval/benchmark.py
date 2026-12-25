@@ -112,6 +112,9 @@ def run():
 
     lines = CACHE / "corpus.lines"
     lines.write_text("\n".join(texts) + "\n", encoding="utf-8")
+    # Not used here: input for `postings bench corpus.lines queries.lines`.
+    (CACHE / "queries.lines").write_text(
+        "".join(" ".join(queries[qid].split()) + "\n" for qid in qrels), encoding="utf-8")
     methods = ["bm25", "dense", "hybrid"]
     samples = {name: [] for name in methods}
     metrics = {name: [] for name in methods}
